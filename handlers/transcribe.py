@@ -8,7 +8,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from telegram import Message, Update
 from telegram.error import (
@@ -39,7 +39,7 @@ from config import (
     TELEGRAM_MAX_MESSAGE_LEN,
 )
 from i18n import get_text
-from utils import mem_guard
+from utils import bot_senders, mem_guard
 from utils.logging_setup import new_request_id, set_chat, set_user
 from utils.markdown import chunk_text, escape_html
 
@@ -150,6 +150,85 @@ async def _safe_edit(message: Optional[Message], text: str, **kwargs) -> bool:
             return False
 
 
+# --- Answers to other bots (who gets one: utils/bot_senders.py) ---
+# Whatever is not a transcript starts with this. A person reads "the file is
+# too long" and understands, a program would file it as the text of its voice.
+BOT_ERROR_PREFIX = "[error] "
+# A person who got no answer asks again, a program just waits. So flood control
+# and network trouble (a restarting Bot API server included) are sat out
+# instead of dropping the reply. A longer flood wait is given up at once: the
+# handler holds a transcription slot meanwhile.
+_BOT_NETWORK_WAITS_SEC = (2.0, 8.0, 30.0)   # one more attempt after each
+_BOT_FLOOD_WAIT_MAX_SEC = 60.0
+
+
+async def _send_to_bot(update: Update, text: str) -> Optional[TelegramError]:
+    """Reply to a bot until Telegram takes it. Never raises: None = delivered,
+    otherwise the error that ended it. After a timeout an earlier copy may have
+    arrived after all: the same answer twice is better for a program than none."""
+    for network_wait in (*_BOT_NETWORK_WAITS_SEC, None):
+        try:
+            await update.message.reply_text(text, do_quote=True,
+                                            allow_sending_without_reply=True)
+            return None
+        except RetryAfter as e:
+            error, wait = e, float(getattr(e, "retry_after", 0) or 0)
+        except TelegramError as e:
+            # BadRequest is a NetworkError subclass, yet asking again cannot help.
+            if isinstance(e, BadRequest) or not isinstance(e, NetworkError):
+                logger.warning("bot_reply_refused class=%s msg=%s", type(e).__name__, e)
+                return e
+            error, wait = e, network_wait
+        if network_wait is None or wait > _BOT_FLOOD_WAIT_MAX_SEC:
+            break
+        logger.info("bot_reply_retry wait=%.0fs class=%s", wait, type(error).__name__)
+        await asyncio.sleep(wait + 0.5)
+    logger.warning("bot_reply_lost class=%s msg=%s", type(error).__name__, error)
+    return error
+
+
+def _split_for_bot(text: str, size: int) -> List[str]:
+    """Parts cut at whitespace, so that joining them with a space gives the
+    text back (a script without spaces is cut at `size`)."""
+    parts, rest = [], text.strip()
+    while len(rest) > size:
+        cut = max(rest.rfind(" ", 1, size + 1), rest.rfind("\n", 1, size + 1))
+        if cut < 1:
+            cut = size
+        parts.append(rest[:cut])
+        rest = rest[cut:].lstrip()
+    parts.append(rest)
+    return parts
+
+
+async def _send_transcription_to_bot(update: Update, user_lang: str, text: str) -> None:
+    """Plain text and nothing else; over the message limit, parts numbered
+    "[2/5] " so that a half is never taken for the whole."""
+    messages = [text]
+    if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
+        parts = _split_for_bot(text, _RAW_CHUNK_SIZE)
+        messages = [f"[{i}/{len(parts)}] {part}" for i, part in enumerate(parts, 1)]
+    for message in messages:
+        error = await _send_to_bot(update, message)
+        if isinstance(error, BadRequest):   # Telegram refused this very text
+            await _tell_bot(update, get_text(user_lang, "error_generic"))
+        if error is not None:
+            return
+
+
+async def _tell_bot(update: Update, text: str) -> None:
+    await _send_to_bot(update, BOT_ERROR_PREFIX + text)
+
+
+async def _tell_failure(update: Update, status_message: Optional[Message], text: str) -> None:
+    """The last word when there is no transcript: a person's status message
+    turns into it; a bot has no status message and gets a reply of its own."""
+    if bot_senders.sender_bot_id(update) is None:
+        await _safe_edit(status_message, text)
+    else:
+        await _tell_bot(update, text)
+
+
 # Telegram's getFile + downloadToDrive occasionally trip a single TimedOut
 # (the request returns mid-flight or the CDN responds slowly). The PTB default
 # is no retry — one blip lands the user on an "error" reply. A single short
@@ -249,6 +328,10 @@ async def _send_transcription(
     status_message: Optional[Message] = None,
 ) -> None:
     """Send the transcription. Handles chunking for messages over the Telegram limit."""
+    if bot_senders.sender_bot_id(update) is not None:
+        await _send_transcription_to_bot(update, user_lang, text)
+        return
+
     prefix = get_text(user_lang, "transcription_label", "")  # ends with the {} formatting
 
     escaped_full = escape_html(text)
@@ -306,6 +389,10 @@ async def _finish_empty(
         error_class=reason,
         latency_ms=int((time.monotonic() - t0) * 1000) if t0 else None,
     )
+    if bot_senders.sender_bot_id(update) is not None:
+        # A bot waits for an answer, in a group too.
+        await _tell_bot(update, get_text(user_lang, "media_no_speech"))
+        return
     if is_group:
         if status_message is not None:
             try:
@@ -393,6 +480,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_lang = user.language_code or "en"
     is_group = chat.type in ("group", "supergroup")
     is_voice_or_video_note = bool(update.message.voice or update.message.video_note)
+    # Only bots from ALLOWED_BOT_IDS get this far (utils/bot_senders.py). They
+    # get one answer per file: the transcript, or BOT_ERROR_PREFIX and the
+    # reason there is none. No "Downloading..." that later turns into text.
+    from_bot = bot_senders.sender_bot_id(update) is not None
 
     # In groups: only process voice/video_note. Silently ignore audio/video files.
     if is_group and not is_voice_or_video_note:
@@ -402,7 +493,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not rate_limit.is_allowed(user.id):
         logger.info("rate_limit_user_blocked")
         analytics.track("rate_limited_user", user=user, chat=chat)
-        await update.message.reply_text(get_text(user_lang, "rate_limit_user"))
+        if not from_bot:
+            await update.message.reply_text(get_text(user_lang, "rate_limit_user"))
+        elif rate_limit.may_tell_bot(user.id):
+            await _tell_bot(update, get_text(user_lang, "rate_limit_user"))
         return
 
     info = _extract_media_info(update.message)
@@ -418,7 +512,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         logger.info("media_rejected reason=%s", reason)
         reason_key = reason.split(" ", 1)[0]   # "too_long" | "too_large"
         analytics.track(f"media_rejected_{reason_key}", user=user, chat=chat, info=info)
-        await update.message.reply_text(msg)
+        if from_bot:
+            await _tell_bot(update, msg)
+        else:
+            await update.message.reply_text(msg)
         return
 
     # Cache hit short-circuit: respond immediately without touching Gemini
@@ -446,9 +543,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         # Quote the source: with two of a user's files in flight at once the
         # answers may land out of order, and the quote says which is which.
-        status_message = await update.message.reply_text(
-            get_text(user_lang, "downloading"), do_quote=True
-        )
+        if not from_bot:
+            status_message = await update.message.reply_text(
+                get_text(user_lang, "downloading"), do_quote=True
+            )
     except BadRequest as e:
         # BadRequest must precede NetworkError (PTB makes BadRequest a
         # NetworkError subclass).
@@ -483,8 +581,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if "too big" in str(e).lower():
                 logger.info("media_rejected reason=too_large_telegram size=%s", info.file_size)
                 analytics.track("media_rejected_too_large", user=user, chat=chat, info=info)
-                await _safe_edit(
-                    status_message,
+                await _tell_failure(
+                    update, status_message,
                     get_text(user_lang, "media_too_large", MAX_FILE_SIZE_MB),
                 )
                 return
@@ -577,7 +675,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except gemini_service.RateLimitedError:
             analytics.track("rate_limited_gemini", user=user, chat=chat, info=info,
                             latency_ms=int((time.monotonic() - t0) * 1000))
-            await _safe_edit(status_message, get_text(user_lang, "rate_limit_error"))
+            await _tell_failure(update, status_message, get_text(user_lang, "rate_limit_error"))
             return
         except gemini_service.ProcessingFailedError as e:
             # Gemini rejected the upload itself (FAILED state). The DB row alone
@@ -589,7 +687,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
             analytics.track("processing_failed", user=user, chat=chat, info=info,
                             latency_ms=int((time.monotonic() - t0) * 1000))
-            await _safe_edit(status_message, get_text(user_lang, "processing_failed"))
+            await _tell_failure(update, status_message, get_text(user_lang, "processing_failed"))
             return
         except gemini_service.TranscriptionDegradedError as e:
             # Gemini still bills for degraded calls — surface the partial usage
@@ -605,7 +703,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             result=partial,
                             error_class=getattr(e, "finish_reason", None),
                             latency_ms=int((time.monotonic() - t0) * 1000))
-            await _safe_edit(status_message, get_text(user_lang, "transcribe_degraded"))
+            await _tell_failure(update, status_message, get_text(user_lang, "transcribe_degraded"))
             return
 
         # Gemini can return success with nothing in it (silence, pure noise, or a
@@ -624,7 +722,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 error_class="empty_text",
                 latency_ms=int((time.monotonic() - t0) * 1000),
             )
-            await _safe_edit(status_message, get_text(user_lang, "transcribe_degraded"))
+            await _tell_failure(update, status_message, get_text(user_lang, "transcribe_degraded"))
             return
 
         # Cache only complete results. A partially-degraded transcript (some
@@ -688,7 +786,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             error_class=type(e).__name__,
             latency_ms=int((time.monotonic() - t0) * 1000),
         )
-        await _safe_edit(status_message, get_text(user_lang, "error_generic"))
+        await _tell_failure(update, status_message, get_text(user_lang, "error_generic"))
     except (TimedOut, NetworkError, RetryAfter) as e:
         # Transient: Telegram API slow/flaky (e.g. getFile timeout) or
         # flood-control 429 on editMessageText when the previous reply just
@@ -705,7 +803,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             error_class=type(e).__name__,
             latency_ms=int((time.monotonic() - t0) * 1000),
         )
-        await _safe_edit(status_message, get_text(user_lang, "error_generic"))
+        await _tell_failure(update, status_message, get_text(user_lang, "error_generic"))
     except Forbidden as e:
         # User blocked the bot mid-flight. Can't reply at all; just record it.
         logger.info("transcribe_forbidden msg=%s", e)
@@ -729,7 +827,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             error_class=type(e).__name__,
             latency_ms=int((time.monotonic() - t0) * 1000),
         )
-        await _safe_edit(status_message, get_text(user_lang, "service_unavailable"))
+        await _tell_failure(update, status_message, get_text(user_lang, "service_unavailable"))
     except Exception as e:
         logger.exception("transcribe_handler_error")
         # If we got past the transcribe() call before the failure, `result` is
@@ -740,7 +838,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             error_class=type(e).__name__,
             latency_ms=int((time.monotonic() - t0) * 1000),
         )
-        await _safe_edit(status_message, get_text(user_lang, "error_generic"))
+        await _tell_failure(update, status_message, get_text(user_lang, "error_generic"))
     finally:
         if temp_path:
             try:

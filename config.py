@@ -218,6 +218,14 @@ MAX_FILE_SIZE_MB = _env_int("MAX_FILE_SIZE_MB", 20)
 RATE_LIMIT_REQUESTS = _env_int("RATE_LIMIT_REQUESTS", 5)
 RATE_LIMIT_WINDOW_SEC = _env_int("RATE_LIMIT_WINDOW_SEC", 60)
 
+# --- Other bots ---
+# Ids of the bots we answer (comma-separated), see utils/bot_senders.py. Empty =
+# no bot gets an answer. Needs Bot-to-Bot Communication Mode on our side and on
+# theirs. Set the same value on every instance: the standby serves them too.
+ALLOWED_BOT_IDS = frozenset(
+    int(s) for s in os.getenv("ALLOWED_BOT_IDS", "").replace(" ", "").split(",") if s.isdecimal()
+)
+
 # --- Cache ---
 # L1 lives in-process; on Render Free (512Mi) a large L1 adds to the RSS that
 # OOM-killed the service on 2026-06-13. Keep it small — L2 (Neon Postgres) backs

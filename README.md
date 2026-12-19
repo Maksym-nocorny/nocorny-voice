@@ -15,6 +15,7 @@ handlers/
   start.py                # /start
   transcribe.py           # voice/audio/video/video_note pipeline
 utils/
+  bot_senders.py          # other bots: allowlist, loop protection
   markdown.py             # HTML escape + chunking for long messages
   logging_setup.py        # structured logger with request/user/chat context
 tests/                    # pytest unit + handler tests
@@ -56,6 +57,21 @@ The bot starts in **polling** mode by default. To use **webhooks** (e.g. on Rend
 - Send a **voice message**, **audio file**, **video**, or **video note** in a private chat → bot replies with the transcription.
 - In groups: only voice messages and video notes are processed (audio/video files are ignored to avoid spam).
 
+### From another bot
+
+Another Telegram bot can send files here and get the text back. Three conditions:
+
+1. **Bot-to-Bot Communication Mode** is on for both bots (in @BotFather).
+2. The asking bot's numeric id is in `ALLOWED_BOT_IDS`. Everybody else's bots are ignored without a reply.
+3. The file is sent as media: `sendVoice` (.ogg with opus, .mp3 or .m4a), `sendAudio`, `sendVideo` or `sendVideoNote`, with `chat_id="@<this bot's username>"`. Documents, texts, commands and edits from a bot are not answered. In groups only voice messages and video notes are.
+
+What comes back, as a reply to the message with the file:
+
+- the transcript as plain text and nothing else. Over 4000 characters it comes in parts, `[1/3] …`, `[2/3] …`; join them with a space;
+- or one message starting with `[error] ` and the reason (no speech, too long, too fast, engine failure).
+
+There are no "Downloading…" status messages. After a network timeout the same answer can come more than once. A passage the engine could not read is marked inside the text as `[фрагмент N: не вдалося розпізнати]` or `[фрагмент N, частина M: не вдалося розпізнати]`. The per-user limits below apply; a bot that goes over them is told once per window and then ignored until it slows down.
+
 ## Limits and protections
 
 Defaults (override via env vars in `.env`):
@@ -67,6 +83,7 @@ Defaults (override via env vars in `.env`):
 | `RATE_LIMIT_REQUESTS` | 5 | Per-user requests allowed... |
 | `RATE_LIMIT_WINDOW_SEC` | 60 | ...within this many seconds |
 | `CACHE_TTL_SEC` | 86400 | Transcription cache lifetime (24 h) |
+| `ALLOWED_BOT_IDS` | empty | Ids of other bots that get an answer, comma-separated |
 
 Identical files (same Telegram `file_unique_id`) are served from cache without re-calling Gemini.
 

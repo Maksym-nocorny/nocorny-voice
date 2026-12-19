@@ -36,11 +36,19 @@ class RateLimiter:
 
 
 _default = RateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SEC)
+# "Too fast" is told to a bot once per window, then silence: a bot that
+# re-sends the moment it gets an error would otherwise ping-pong with us.
+_bot_notice = RateLimiter(1, RATE_LIMIT_WINDOW_SEC)
 
 
 def is_allowed(user_id: int) -> bool:
     return _default.is_allowed(user_id)
 
 
+def may_tell_bot(bot_id: int) -> bool:
+    return _bot_notice.is_allowed(bot_id)
+
+
 def reset() -> None:
     _default.reset()
+    _bot_notice.reset()

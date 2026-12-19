@@ -45,7 +45,7 @@ from config import (
 from handlers.start import start
 from handlers.stats import stats_callback, stats_command
 from handlers.transcribe import handle_message
-from utils import keep_alive, mem_guard
+from utils import bot_senders, keep_alive, mem_guard
 from utils.logging_setup import setup_logging
 from utils.update_processor import FairUpdateProcessor
 
@@ -204,6 +204,15 @@ class QuietCloudBot(ExtBot):
         self._initialized = True
 
 
+def _drop_update(update: object):
+    """Updates nobody may answer, discarded before they take a slot: other
+    bots' messages (both instances) and, on the primary, the stale backlog
+    after a standby watch (no-op unless armed; may return an awaitable)."""
+    if bot_senders.should_drop(update):
+        return True
+    return bot_lease.backlog_drop(update) if BOT_INSTANCE == bot_lease.PRIMARY else False
+
+
 _draining = False
 
 
@@ -322,8 +331,7 @@ def main() -> None:
         # (2026-09-27: 11 forwarded voices held the whole bot ~3.5 min).
         .concurrent_updates(FairUpdateProcessor(
             MAX_CONCURRENT_TRANSCRIPTIONS, MAX_CONCURRENT_PER_USER,
-            # Primary only: stale backlog after a standby watch (no-op unless armed).
-            drop_fn=bot_lease.backlog_drop if BOT_INSTANCE == bot_lease.PRIMARY else None))
+            drop_fn=_drop_update))
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
         .build()

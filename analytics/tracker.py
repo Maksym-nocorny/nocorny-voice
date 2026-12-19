@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     from telegram import Chat, User
 
+from config import ALLOWED_BOT_IDS
 from utils.logging_setup import get_request_id
 
 from . import pool
@@ -185,8 +186,10 @@ def track(event_type: str, *, user: Optional[User], chat: Optional[Chat],
     wins (used for cache-hit events where there is no fresh Gemini result).
     """
     queue = _state.queue
-    if queue is None or user is None or chat is None or getattr(user, "is_bot", False):
+    if queue is None or user is None or chat is None:
         return
+    if getattr(user, "is_bot", False) and user.id not in ALLOWED_BOT_IDS:
+        return   # allowed bots count like people: what they cost belongs in /stats
 
     event = _Event(
         user_id=user.id,
